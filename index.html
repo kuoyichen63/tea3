@@ -1,0 +1,771 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>小農鮮奶茶飲點餐系統</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Noto Sans TC', sans-serif;
+            background-color: #f3f4f6;
+        }
+        /* 自定義捲軸 */
+        ::-webkit-scrollbar {
+            width: 8px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #f1f1f1;
+            border-radius: 4px;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #cbd5e1;
+            border-radius: 4px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #94a3b8;
+        }
+        .loading-spinner {
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #ec4899;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body class="text-gray-800">
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, query, serverTimestamp, orderBy } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firebase Configuration (Provided by environment or default)
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {
+            // Placeholder for local development if needed, but the environment should provide this.
+            // DO NOT put real credentials here in the prompt.
+        };
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'tea-order-app';
+
+        let app, db, auth, currentUser;
+
+        // Menu Data based on the provided image
+        const menuItems = [
+            { id: '1', name: '初鹿鮮奶茶', enName: 'Chulu Black Tea Latte', price: 60, fixedSweetness: false, tags: ['熱銷'] },
+            { id: '2', name: '初鹿鮮奶綠', enName: 'Chulu Green Tea Latte', price: 60, fixedSweetness: false },
+            { id: '3', name: '紅豆鮮奶茶', enName: 'Black Tea Latte With Red Beans & Boba', desc: '[含紅豆.珍珠]', price: 70, fixedSweetness: false },
+            { id: '4', name: '布丁鮮奶茶', enName: 'Black Tea Latte With Pudding', price: 70, fixedSweetness: false },
+            { id: '5', name: '珍珠鮮奶茶', enName: 'Black Tea Latte With Boba', price: 65, fixedSweetness: false },
+            { id: '6', name: '珍珠鮮奶綠', enName: 'Green Tea Latte With Boba', price: 65, fixedSweetness: false },
+            { id: '7', name: '大甲芋頭鮮奶', enName: 'Tachia Taro Latte', desc: '[甜度固定]', price: 75, fixedSweetness: true },
+            { id: '8', name: '芋頭西米露', enName: 'Taro Latte With Sago', desc: '[甜度固定]', price: 75, fixedSweetness: true, tags: ['推薦'] },
+            { id: '9', name: '芋泥珠珠', enName: 'Taro Latte With Taro Balls & Boba', desc: '[甜度固定]', price: 80, fixedSweetness: true }
+        ];
+
+        const sweetnessOptions = ['正常糖', '少糖', '半糖', '微糖', '無糖'];
+        const iceOptions = ['正常冰', '少冰', '微冰', '去冰', '完全去冰', '常溫', '溫', '熱'];
+
+        // State
+        let cart = [];
+        let orders = [];
+        let allAdminOrders = []; // 新增：用於儲存所有訂單的陣列
+
+        // UI Elements
+        const loadingScreen = document.getElementById('loading-screen');
+        const mainContent = document.getElementById('main-content');
+        const menuContainer = document.getElementById('menu-container');
+        const cartItemsContainer = document.getElementById('cart-items');
+        const cartTotalEl = document.getElementById('cart-total');
+        const checkoutBtn = document.getElementById('checkout-btn');
+        const orderHistoryContainer = document.getElementById('order-history');
+        const orderModal = document.getElementById('order-modal');
+        const orderModalTitle = document.getElementById('order-modal-title');
+        const sweetnessSelect = document.getElementById('sweetness-select');
+        const iceSelect = document.getElementById('ice-select');
+        const quantityInput = document.getElementById('quantity-input');
+        const confirmAddBtn = document.getElementById('confirm-add-btn');
+        const cancelAddBtn = document.getElementById('cancel-add-btn');
+        const sweetnessContainer = document.getElementById('sweetness-container');
+        const toast = document.getElementById('toast');
+        const toastMsg = document.getElementById('toast-msg');
+        
+        // 新增 UI Elements
+        const adminBtn = document.getElementById('admin-btn');
+        const adminModal = document.getElementById('admin-modal');
+        const adminOrderList = document.getElementById('admin-order-list');
+
+        let currentSelectedItem = null;
+
+        async function initFirebase() {
+            try {
+                if (Object.keys(firebaseConfig).length === 0) {
+                   console.warn("Firebase config is empty. Running in memory mode only.");
+                   hideLoading();
+                   renderMenu();
+                   return; // Skip Firebase init
+                }
+
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // Authentication
+                const token = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+                if (token) {
+                    await signInWithCustomToken(auth, token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        currentUser = user;
+                        console.log("Logged in as:", user.uid);
+                        hideLoading();
+                        renderMenu();
+                        setupOrderListener();
+                        setupAdminOrderListener(); // 新增：監聽所有訂單
+                    } else {
+                        // User is signed out
+                        currentUser = null;
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase initialization error:", error);
+                showToast("資料庫連線失敗，目前為離線模式");
+                hideLoading();
+                renderMenu();
+            }
+        }
+
+        function hideLoading() {
+            if(loadingScreen) loadingScreen.classList.add('hidden');
+            if(mainContent) mainContent.classList.remove('hidden');
+        }
+
+        function showToast(message) {
+            if(!toast || !toastMsg) return;
+            toastMsg.textContent = message;
+            toast.classList.remove('translate-y-full', 'opacity-0');
+            setTimeout(() => {
+                toast.classList.add('translate-y-full', 'opacity-0');
+            }, 3000);
+        }
+
+        function renderMenu() {
+            if(!menuContainer) return;
+            menuContainer.innerHTML = '';
+            menuItems.forEach(item => {
+                const itemDiv = document.createElement('div');
+                itemDiv.className = 'bg-white rounded-xl shadow-sm p-4 flex justify-between items-center hover:shadow-md transition-shadow border border-gray-100 cursor-pointer';
+                itemDiv.onclick = () => openOrderModal(item);
+                
+                let tagsHtml = '';
+                if(item.tags) {
+                    item.tags.forEach(tag => {
+                        tagsHtml += `<span class="bg-pink-100 text-pink-600 text-xs px-2 py-1 rounded-full mr-2">${tag}</span>`;
+                    });
+                }
+
+                itemDiv.innerHTML = `
+                    <div class="flex-1">
+                        <div class="flex items-center mb-1">
+                            <h3 class="text-lg font-bold text-gray-800 mr-2">${item.name}</h3>
+                            ${tagsHtml}
+                        </div>
+                        <p class="text-sm text-blue-600 font-medium">${item.enName}</p>
+                        ${item.desc ? `<p class="text-xs text-orange-500 mt-1">${item.desc}</p>` : ''}
+                    </div>
+                    <div class="flex flex-col items-end justify-between ml-4">
+                        <span class="text-xl font-bold text-gray-800 mb-2">NT$${item.price}</span>
+                        <button class="bg-pink-500 hover:bg-pink-600 text-white rounded-full w-8 h-8 flex items-center justify-center transition-colors shadow-sm">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                                <path fill-rule="evenodd" d="M10 5a1 1 0 011 1v3h3a1 1 0 110 2h-3v3a1 1 0 11-2 0v-3H6a1 1 0 110-2h3V6a1 1 0 011-1z" clip-rule="evenodd" />
+                            </svg>
+                        </button>
+                    </div>
+                `;
+                menuContainer.appendChild(itemDiv);
+            });
+        }
+
+        function openOrderModal(item) {
+            currentSelectedItem = item;
+            if(!orderModal || !orderModalTitle || !sweetnessContainer || !sweetnessSelect || !iceSelect || !quantityInput) return;
+
+            orderModalTitle.textContent = item.name;
+            
+            // Setup options
+            sweetnessSelect.innerHTML = '';
+            if (item.fixedSweetness) {
+                sweetnessContainer.style.display = 'none';
+                sweetnessSelect.innerHTML = `<option value="固定">固定</option>`;
+            } else {
+                sweetnessContainer.style.display = 'block';
+                sweetnessOptions.forEach(opt => {
+                    sweetnessSelect.innerHTML += `<option value="${opt}">${opt}</option>`;
+                });
+            }
+
+            iceSelect.innerHTML = '';
+            iceOptions.forEach(opt => {
+                iceSelect.innerHTML += `<option value="${opt}">${opt}</option>`;
+            });
+
+            quantityInput.value = 1;
+            orderModal.classList.remove('hidden');
+            orderModal.classList.add('flex');
+        }
+
+        function closeOrderModal() {
+            if(!orderModal) return;
+            orderModal.classList.add('hidden');
+            orderModal.classList.remove('flex');
+            // currentSelectedItem = null;
+        }
+
+        function addToCart() {
+            if (!currentSelectedItem) return;
+
+            const quantity = parseInt(quantityInput.value);
+            if (isNaN(quantity) || quantity <= 0) return;
+
+            const sweetness = currentSelectedItem.fixedSweetness ? '固定甜度' : sweetnessSelect.value;
+            const ice = iceSelect.value;
+
+            const cartItem = {
+                id: Date.now().toString(), // local id
+                item: currentSelectedItem,
+                sweetness,
+                ice,
+                quantity,
+                subtotal: currentSelectedItem.price * quantity
+            };
+
+            cart.push(cartItem);
+            updateCartUI();
+            closeOrderModal();
+            showToast(`已加入購物車: ${currentSelectedItem.name}`);
+        }
+
+        function removeFromCart(cartItemId) {
+            cart = cart.filter(item => item.id !== cartItemId);
+            updateCartUI();
+        }
+
+        function updateCartUI() {
+            if(!cartItemsContainer || !cartTotalEl || !checkoutBtn) return;
+            
+            cartItemsContainer.innerHTML = '';
+            let total = 0;
+
+            if (cart.length === 0) {
+                cartItemsContainer.innerHTML = '<p class="text-gray-400 text-center py-4">購物車是空的</p>';
+                checkoutBtn.disabled = true;
+                checkoutBtn.classList.add('opacity-50', 'cursor-not-allowed');
+            } else {
+                checkoutBtn.disabled = false;
+                checkoutBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+                
+                cart.forEach(cartItem => {
+                    total += cartItem.subtotal;
+                    const itemDiv = document.createElement('div');
+                    itemDiv.className = 'flex justify-between items-center py-3 border-b border-gray-100 last:border-0';
+                    itemDiv.innerHTML = `
+                        <div class="flex-1">
+                            <div class="font-medium text-gray-800">${cartItem.item.name} x ${cartItem.quantity}</div>
+                            <div class="text-xs text-gray-500">${cartItem.sweetness} / ${cartItem.ice}</div>
+                        </div>
+                        <div class="flex items-center">
+                            <span class="font-bold mr-3">NT$${cartItem.subtotal}</span>
+                            <button onclick="window.removeFromCart('${cartItem.id}')" class="text-red-400 hover:text-red-600">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                                  <path fill-rule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z" clip-rule="evenodd" />
+                                </svg>
+                            </button>
+                        </div>
+                    `;
+                    cartItemsContainer.appendChild(itemDiv);
+                });
+            }
+
+            cartTotalEl.textContent = `NT$${total}`;
+        }
+
+        async function submitOrder() {
+            if (cart.length === 0) return;
+            
+            // 確保 Firebase 和使用者都已經準備好
+            if (!db || !currentUser) {
+                console.error("Firebase db is undefined or User is not logged in:", { db: !!db, currentUser: !!currentUser });
+                showToast("連線或登入狀態異常，請重新整理頁面。");
+                return;
+            }
+
+            checkoutBtn.disabled = true;
+            checkoutBtn.innerHTML = '<span class="loading-spinner w-4 h-4 mr-2 border-white border-t-transparent border-2"></span>送出中...';
+
+            try {
+                // Rule 1 & 3: Use specific path for private data, guarded by auth
+                const userOrdersRef = collection(db, 'artifacts', appId, 'users', currentUser.uid, 'orders');
+                // 新增：同時將訂單寫入公開路徑，以便店家後台查看 (Rule 1)
+                const publicOrdersRef = collection(db, 'artifacts', appId, 'public', 'data', 'all_orders');
+                
+                const orderData = {
+                    userId: currentUser.uid, // 記錄是誰點的
+                    items: cart,
+                    totalAmount: cart.reduce((sum, item) => sum + item.subtotal, 0),
+                    status: 'pending', // pending, preparing, ready, completed
+                    createdAt: serverTimestamp()
+                };
+
+                // 儲存到個人歷史紀錄
+                await addDoc(userOrdersRef, orderData);
+                // 儲存到店家總訂單
+                await addDoc(publicOrdersRef, orderData);
+                
+                // Clear cart on success
+                cart = [];
+                updateCartUI();
+                showToast("訂單已成功送出！");
+
+            } catch (error) {
+                console.error("Error submitting order:", error);
+                
+                // 提供更詳細的錯誤提示
+                if (error.code === 'permission-denied') {
+                    showToast("送出失敗：權限不足，請確認 Firebase 設定。");
+                } else {
+                    showToast("送出訂單失敗，請稍後再試。");
+                }
+            } finally {
+                checkoutBtn.disabled = false;
+                checkoutBtn.innerHTML = '確認結帳';
+            }
+        }
+
+        function setupOrderListener() {
+            if (!currentUser || !db) return;
+
+            // Rule 1 & 2 & 3: Private path, no complex queries, auth guarded
+            const userOrdersRef = collection(db, 'artifacts', appId, 'users', currentUser.uid, 'orders');
+            
+            // Since we can't use complex orderBy according to Rule 2, we just get the collection
+            // and sort in memory if needed. However, serverTimestamp helps.
+            // Actually, a simple orderBy usually works without composite indexes if it's just one field.
+            // Let's stick to no complex queries and fetch all, then sort.
+            const q = query(userOrdersRef);
+
+            onSnapshot(q, (snapshot) => {
+                orders = [];
+                snapshot.forEach((doc) => {
+                    orders.push({ id: doc.id, ...doc.data() });
+                });
+                
+                // Sort by createdAt descending in memory
+                orders.sort((a, b) => {
+                    const timeA = a.createdAt ? a.createdAt.toMillis() : Date.now();
+                    const timeB = b.createdAt ? b.createdAt.toMillis() : Date.now();
+                    return timeB - timeA;
+                });
+
+                renderOrderHistory();
+            }, (error) => {
+                console.error("Error listening to orders:", error);
+                // Optional: showToast("無法取得最新訂單狀態");
+            });
+        }
+
+        function renderOrderHistory() {
+            if(!orderHistoryContainer) return;
+            orderHistoryContainer.innerHTML = '';
+
+            if (orders.length === 0) {
+                orderHistoryContainer.innerHTML = '<div class="text-center text-gray-400 py-6">目前沒有訂單紀錄</div>';
+                return;
+            }
+
+            orders.forEach(order => {
+                const date = order.createdAt ? new Date(order.createdAt.toMillis()).toLocaleString('zh-TW', {
+                    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+                }) : '處理中...';
+
+                const statusMap = {
+                    'pending': { text: '待處理', class: 'bg-yellow-100 text-yellow-800' },
+                    'preparing': { text: '製作中', class: 'bg-blue-100 text-blue-800' },
+                    'ready': { text: '可取餐', class: 'bg-green-100 text-green-800' },
+                    'completed': { text: '已完成', class: 'bg-gray-100 text-gray-800' }
+                };
+
+                const status = statusMap[order.status] || statusMap['pending'];
+
+                let itemsHtml = order.items.map(i => `<div class="text-sm truncate">${i.item.name} x${i.quantity}</div>`).join('');
+
+                const orderDiv = document.createElement('div');
+                orderDiv.className = 'bg-white rounded-xl p-4 shadow-sm border border-gray-100 mb-3';
+                orderDiv.innerHTML = `
+                    <div class="flex justify-between items-start mb-2">
+                        <div>
+                            <span class="text-xs text-gray-500">${date}</span>
+                        </div>
+                        <span class="text-xs px-2 py-1 rounded-full font-medium ${status.class}">${status.text}</span>
+                    </div>
+                    <div class="text-gray-700 mb-2">${itemsHtml}</div>
+                    <div class="flex justify-between items-center border-t border-gray-50 pt-2 mt-2">
+                        <span class="text-sm text-gray-500">總計</span>
+                        <span class="font-bold text-gray-800">NT$${order.totalAmount}</span>
+                    </div>
+                `;
+                orderHistoryContainer.appendChild(orderDiv);
+            });
+        }
+
+        // 新增：監聽店家後台的所有訂單
+        function setupAdminOrderListener() {
+            if (!currentUser || !db) return;
+
+            // Rule 1 & 2: Public path, no complex queries
+            const publicOrdersRef = collection(db, 'artifacts', appId, 'public', 'data', 'all_orders');
+            const q = query(publicOrdersRef);
+
+            onSnapshot(q, (snapshot) => {
+                allAdminOrders = [];
+                snapshot.forEach((doc) => {
+                    allAdminOrders.push({ id: doc.id, ...doc.data() });
+                });
+                
+                // 記憶體內排序 (由新到舊)
+                allAdminOrders.sort((a, b) => {
+                    const timeA = a.createdAt ? a.createdAt.toMillis() : Date.now();
+                    const timeB = b.createdAt ? b.createdAt.toMillis() : Date.now();
+                    return timeB - timeA;
+                });
+
+                if(!adminModal.classList.contains('hidden')) {
+                    renderAdminOrders();
+                }
+            }, (error) => {
+                console.error("Error listening to all orders:", error);
+            });
+        }
+
+        // 新增：打開店家後台
+        function openAdminModal() {
+            if(!adminModal) return;
+            adminModal.classList.remove('hidden');
+            adminModal.classList.add('flex');
+            renderAdminOrders();
+        }
+
+        // 新增：關閉店家後台
+        function closeAdminModal() {
+            if(!adminModal) return;
+            adminModal.classList.add('hidden');
+            adminModal.classList.remove('flex');
+        }
+
+        // 新增：渲染店家後台訂單列表
+        function renderAdminOrders() {
+            if(!adminOrderList) return;
+            
+            adminOrderList.innerHTML = '';
+            
+            if (allAdminOrders.length === 0) {
+                adminOrderList.innerHTML = '<div class="text-center text-gray-500 py-10">目前尚無任何訂單</div>';
+                return;
+            }
+
+            allAdminOrders.forEach(order => {
+                const date = order.createdAt ? new Date(order.createdAt.toMillis()).toLocaleString('zh-TW', {
+                    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
+                }) : '剛剛';
+
+                const statusColors = {
+                    'pending': 'bg-yellow-100 text-yellow-800',
+                    'preparing': 'bg-blue-100 text-blue-800',
+                    'ready': 'bg-green-100 text-green-800',
+                    'completed': 'bg-gray-100 text-gray-800'
+                };
+                
+                const statusLabels = {
+                    'pending': '待處理',
+                    'preparing': '製作中',
+                    'ready': '可取餐',
+                    'completed': '已完成'
+                };
+
+                const statusColor = statusColors[order.status] || statusColors['pending'];
+                const statusLabel = statusLabels[order.status] || '未知狀態';
+
+                let itemsHtml = '';
+                order.items.forEach(item => {
+                    itemsHtml += `<div class="text-sm text-gray-700 flex justify-between py-1 border-b border-gray-50 last:border-0">
+                        <span>${item.item.name} (${item.sweetness}/${item.ice}) x ${item.quantity}</span>
+                        <span class="font-medium">$${item.subtotal}</span>
+                    </div>`;
+                });
+
+                const orderDiv = document.createElement('div');
+                orderDiv.className = 'bg-gray-50 rounded-xl p-4 mb-4 border border-gray-200';
+                orderDiv.innerHTML = `
+                    <div class="flex justify-between items-start mb-3">
+                        <div>
+                            <div class="text-xs text-gray-400 mb-1">訂單時間: ${date}</div>
+                            <div class="text-xs text-gray-500 truncate w-40" title="${order.userId}">客戶 ID: ${order.userId.substring(0, 8)}...</div>
+                        </div>
+                        <span class="text-xs px-2 py-1 rounded-full font-bold shadow-sm ${statusColor}">${statusLabel}</span>
+                    </div>
+                    <div class="bg-white rounded-lg p-3 mb-3 border border-gray-100">
+                        ${itemsHtml}
+                    </div>
+                    <div class="flex justify-between items-center pt-2 border-t border-gray-200">
+                        <span class="font-bold text-gray-600">訂單總計</span>
+                        <span class="font-bold text-pink-600 text-lg">NT$${order.totalAmount}</span>
+                    </div>
+                `;
+                adminOrderList.appendChild(orderDiv);
+            });
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            // Bind functions to window so inline handlers work
+            window.removeFromCart = removeFromCart;
+            window.closeOrderModal = closeOrderModal; // 確保之前的也能運作
+            window.closeAdminModal = closeAdminModal; // 綁定關閉後台函式
+
+            if(cancelAddBtn) cancelAddBtn.addEventListener('click', closeOrderModal);
+            if(confirmAddBtn) confirmAddBtn.addEventListener('click', addToCart);
+            if(checkoutBtn) checkoutBtn.addEventListener('click', submitOrder);
+            if(adminBtn) adminBtn.addEventListener('click', openAdminModal); // 綁定打開後台按鈕
+            
+            // Quantity buttons
+            document.getElementById('btn-minus').addEventListener('click', () => {
+                let val = parseInt(quantityInput.value);
+                if(val > 1) quantityInput.value = val - 1;
+            });
+            document.getElementById('btn-plus').addEventListener('click', () => {
+                let val = parseInt(quantityInput.value);
+                quantityInput.value = val + 1;
+            });
+
+            // Start
+            initFirebase();
+            updateCartUI(); // Initial empty state
+        });
+
+    </script>
+
+    <!-- Loading Screen -->
+    <div id="loading-screen" class="fixed inset-0 bg-white z-50 flex flex-col items-center justify-center">
+        <div class="loading-spinner mb-4"></div>
+        <p class="text-gray-500 font-medium">載入系統中...</p>
+    </div>
+
+    <!-- Main Content -->
+    <div id="main-content" class="hidden max-w-md mx-auto min-h-screen bg-gray-50 relative pb-20 lg:max-w-4xl lg:flex lg:gap-6 lg:p-6 lg:pb-6">
+        
+        <!-- Left Column: Header & Menu (Scrollable) -->
+        <div class="lg:flex-1 lg:flex lg:flex-col h-full overflow-y-auto">
+            <!-- Header -->
+            <header class="bg-pink-600 text-white p-6 rounded-b-3xl shadow-md lg:rounded-3xl lg:mb-6 shrink-0 relative overflow-hidden flex justify-between items-start">
+                <div>
+                    <div class="absolute -right-10 -top-10 w-32 h-32 bg-pink-500 rounded-full opacity-50"></div>
+                    <div class="absolute right-10 -bottom-10 w-24 h-24 bg-pink-400 rounded-full opacity-50"></div>
+                    <div class="relative z-10">
+                        <h1 class="text-2xl font-bold mb-1 tracking-wider">小農鮮奶茶飲</h1>
+                        <p class="text-pink-100 text-sm">Local Farming Latte Beverages</p>
+                        <div class="mt-4 inline-block bg-white/20 backdrop-blur-sm rounded-lg px-3 py-1 text-xs font-medium border border-white/30">
+                            營業中 • 歡迎點餐
+                        </div>
+                    </div>
+                </div>
+                <!-- 新增：店家後台管理按鈕 -->
+                <button id="admin-btn" class="relative z-10 bg-white/20 hover:bg-white/30 backdrop-blur-sm transition-colors border border-white/40 text-white p-2 rounded-xl shadow-sm flex items-center justify-center group">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />
+                    </svg>
+                    <span class="hidden group-hover:inline-block ml-2 text-sm font-medium whitespace-nowrap">店家管理</span>
+                </button>
+            </header>
+
+            <!-- Menu Section -->
+            <main class="p-4 flex-1">
+                <div class="flex items-center justify-between mb-4">
+                    <h2 class="text-lg font-bold text-gray-700 flex items-center">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 mr-1 text-pink-500" viewBox="0 0 20 20" fill="currentColor">
+                            <path d="M13 14v6m-4-11v11M5 14v6m2-15V2m7 3V2m-9 8v6" />
+                        </svg>
+                        飲品選單
+                    </h2>
+                </div>
+                <div id="menu-container" class="space-y-3 pb-24 lg:pb-0">
+                    <!-- Menu items will be injected here -->
+                </div>
+            </main>
+        </div>
+
+        <!-- Right Column: Cart & Orders (Fixed on desktop) -->
+        <div class="lg:w-[350px] lg:flex lg:flex-col lg:shrink-0 lg:h-[calc(100vh-3rem)] sticky top-6 space-y-6">
+            
+            <!-- Shopping Cart Panel -->
+            <div class="bg-white rounded-3xl shadow-sm border border-gray-100 flex-1 flex flex-col overflow-hidden max-h-[50vh] lg:max-h-none">
+                <div class="p-4 border-b border-gray-100 bg-gray-50/50">
+                    <h2 class="text-lg font-bold text-gray-700">🛒 購物車</h2>
+                </div>
+                <div id="cart-items" class="p-4 overflow-y-auto flex-1 bg-white">
+                    <!-- Cart items will be injected here -->
+                </div>
+                <div class="p-4 bg-gray-50 border-t border-gray-100 mt-auto shrink-0">
+                    <div class="flex justify-between items-center mb-4">
+                        <span class="text-gray-600 font-medium">總計金額</span>
+                        <span id="cart-total" class="text-2xl font-bold text-pink-600">NT$0</span>
+                    </div>
+                    <button id="checkout-btn" disabled class="w-full bg-pink-600 hover:bg-pink-700 text-white font-bold py-3 rounded-xl transition-colors shadow-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center">
+                        確認結帳
+                    </button>
+                </div>
+            </div>
+
+            <!-- Order History Panel -->
+            <div class="bg-white rounded-3xl shadow-sm border border-gray-100 flex-1 flex flex-col overflow-hidden hidden lg:flex">
+                <div class="p-4 border-b border-gray-100 bg-gray-50/50">
+                    <h2 class="text-lg font-bold text-gray-700">📜 訂單狀態</h2>
+                </div>
+                <div id="order-history" class="p-4 overflow-y-auto flex-1 bg-gray-50/30">
+                    <!-- Order history will be injected here -->
+                </div>
+            </div>
+        </div>
+
+        <!-- Mobile Sticky Cart Bar (Hidden on Desktop) -->
+        <div class="fixed bottom-0 left-0 right-0 bg-white border-t border-gray-200 p-4 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.05)] z-30 lg:hidden flex justify-between items-center pb-safe">
+            <div>
+                <div class="text-xs text-gray-500">購物車總計</div>
+                <div id="mobile-cart-total" class="text-xl font-bold text-pink-600">NT$0</div>
+            </div>
+            <button onclick="document.querySelector('.lg\\:w-\\[350px\\]').scrollIntoView({behavior: 'smooth'})" class="bg-gray-800 text-white px-6 py-2 rounded-full font-medium">
+                查看購物車
+            </button>
+        </div>
+        <script>
+            // Sync mobile total with main total
+            const observer = new MutationObserver((mutations) => {
+                document.getElementById('mobile-cart-total').textContent = document.getElementById('cart-total').textContent;
+            });
+            observer.observe(document.getElementById('cart-total'), { childList: true, characterData: true, subtree: true });
+        </script>
+    </div>
+
+    <!-- Order Options Modal -->
+    <div id="order-modal" class="fixed inset-0 bg-black/60 z-50 hidden flex-col items-center justify-end sm:justify-center backdrop-blur-sm">
+        <div class="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl transform transition-transform animate-[slideUp_0.3s_ease-out]">
+            <div class="flex justify-between items-center mb-4">
+                <h3 id="order-modal-title" class="text-xl font-bold text-gray-800">飲品名稱</h3>
+                <button onclick="window.closeOrderModal()" class="text-gray-400 hover:text-gray-600 bg-gray-100 rounded-full p-1">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                </button>
+            </div>
+
+            <div class="space-y-5">
+                <!-- Sweetness -->
+                <div id="sweetness-container">
+                    <label class="block text-sm font-medium text-gray-700 mb-2">甜度</label>
+                    <select id="sweetness-select" class="w-full bg-gray-50 border border-gray-200 text-gray-700 py-3 px-4 rounded-xl focus:outline-none focus:ring-2 focus:ring-pink-500 appearance-none">
+                        <!-- Options generated by JS -->
+                    </select>
+                </div>
+
+                <!-- Ice -->
+                <div>
+                    <label class="block text-sm font-medium text-gray-700 mb-2">冰塊</label>
+                    <select id="ice-select" class="w-full bg-gray-50 border border-gray-200 text-gray-700 py-3 px-4 rounded-xl focus:outline-none focus:ring-2 focus:ring-pink-500 appearance-none">
+                        <!-- Options generated by JS -->
+                    </select>
+                </div>
+
+                <!-- Quantity -->
+                <div>
+                    <label class="block text-sm font-medium text-gray-700 mb-2">數量</label>
+                    <div class="flex items-center">
+                        <button id="btn-minus" class="bg-gray-100 text-gray-600 hover:bg-gray-200 w-10 h-10 rounded-l-xl flex items-center justify-center font-bold text-xl border border-gray-200 border-r-0 transition-colors">-</button>
+                        <input type="number" id="quantity-input" value="1" min="1" class="w-16 h-10 text-center border-y border-gray-200 bg-white font-medium text-gray-800 focus:outline-none appearance-none m-0 p-0" readonly>
+                        <button id="btn-plus" class="bg-gray-100 text-gray-600 hover:bg-gray-200 w-10 h-10 rounded-r-xl flex items-center justify-center font-bold text-xl border border-gray-200 border-l-0 transition-colors">+</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="mt-8 flex gap-3">
+                <button id="cancel-add-btn" class="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-700 font-medium py-3 rounded-xl transition-colors">
+                    取消
+                </button>
+                <button id="confirm-add-btn" class="flex-1 bg-pink-600 hover:bg-pink-700 text-white font-medium py-3 rounded-xl transition-colors shadow-sm">
+                    加入購物車
+                </button>
+            </div>
+        </div>
+    </div>
+    
+    <!-- 店家管理後台 Modal (新增) -->
+    <div id="admin-modal" class="fixed inset-0 bg-gray-900/80 z-50 hidden flex-col items-center justify-center backdrop-blur-sm p-4 sm:p-6">
+        <div class="bg-white w-full max-w-2xl h-[90vh] sm:h-[80vh] rounded-3xl shadow-2xl flex flex-col overflow-hidden transform transition-all">
+            <!-- Modal Header -->
+            <div class="bg-gray-800 text-white p-5 flex justify-between items-center shrink-0">
+                <div class="flex items-center">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 mr-2 text-pink-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 002-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+                    </svg>
+                    <h3 class="text-xl font-bold tracking-wide">店家訂單管理中心</h3>
+                </div>
+                <button onclick="window.closeAdminModal()" class="text-gray-300 hover:text-white bg-gray-700 hover:bg-gray-600 rounded-full p-2 transition-colors">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                </button>
+            </div>
+            
+            <!-- Modal Body (Scrollable) -->
+            <div class="flex-1 bg-gray-100 p-4 sm:p-6 overflow-y-auto">
+                <div class="mb-4 flex items-center justify-between">
+                    <h4 class="font-bold text-gray-700">所有顧客訂單</h4>
+                    <span class="text-xs bg-pink-100 text-pink-700 px-3 py-1 rounded-full font-medium">即時更新</span>
+                </div>
+                
+                <div id="admin-order-list" class="space-y-4">
+                    <!-- 管理員訂單列表將注入於此 -->
+                    <div class="flex justify-center py-10">
+                         <div class="loading-spinner"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <style>
+        @keyframes slideUp {
+            from { transform: translateY(100%); }
+            to { transform: translateY(0); }
+        }
+        /* Fix for mobile safe area padding */
+        .pb-safe { padding-bottom: env(safe-area-inset-bottom); }
+    </style>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="fixed bottom-20 lg:bottom-10 left-1/2 transform -translate-x-1/2 bg-gray-800 text-white px-6 py-3 rounded-full shadow-lg transition-all duration-300 translate-y-full opacity-0 z-50 flex items-center pointer-events-none">
+        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 mr-2 text-green-400" viewBox="0 0 20 20" fill="currentColor">
+            <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd" />
+        </svg>
+        <span id="toast-msg" class="font-medium text-sm"></span>
+    </div>
+
+</body>
+</html>
